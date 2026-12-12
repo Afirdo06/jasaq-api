@@ -25,8 +25,6 @@ class SellerDashboardController extends Controller
             ->count();
 
         // Orders
-        // Catatan: nilai status di project kemungkinan beragam. Daripada hardcode sebagian saja,
-        // gunakan pendekatan berbasis set status yang umum dipakai di sistem.
         $activeOrders = Order::where('seller_id', $sellerId)
             ->whereIn('status', ['pending', 'paid', 'processing', 'in_progress', 'delivered', 'active'])
             ->count();
@@ -35,31 +33,12 @@ class SellerDashboardController extends Controller
             ->whereIn('status', ['completed', 'done', 'finished'])
             ->count();
 
-
-        // Fallback: jika status sistem menggunakan nilai lain, ambil berdasarkan pola.
-        // (Untuk menghindari dashboard bernilai 0 ketika status tidak sesuai mapping.)
-        if ($activeOrders === 0) {
-            $activeOrders = Order::where('seller_id', $sellerId)
-                ->whereNotIn('status', ['cancelled', 'canceled', 'rejected', 'failed'])
-                ->count();
-        }
-
-        if ($finishedOrders === 0) {
-            $finishedOrders = Order::where('seller_id', $sellerId)
-                ->whereIn('status', ['completed', 'done', 'finished'])
-                ->count();
-        }
-
-
-
         $balance = SellerBalance::firstOrCreate(
             ['user_id' => $sellerId],
             ['total_balance' => 0, 'pending_balance' => 0, 'available_balance' => 0, 'withheld_balance' => 0]
         );
 
         // Pendapatan
-        // Catatan: di DB 'type' bisa berbeda-beda. Gunakan agregasi berbasis type yang paling relevan.
-        // Untuk menghindari dashboard bernilai 0 karena mismatch type, kita fallback ke 'seller_earning' bila escrow_release tidak ada.
         $incomeTotal = (float) Order::where('seller_id', $sellerId)
             ->where('status', 'completed')
             ->sum('total_price');
@@ -69,46 +48,36 @@ class SellerDashboardController extends Controller
             ->sum('amount');
 
 
-        // Rating & ulasan dari review milik seller
-        // Catatan: di project ini nilai status review bisa saja tidak selalu 'approved'.
-        // Untuk menghindari dashboard bernilai 0 akibat mismatch status, gunakan rating semua review yang ada untuk seller.
-        // Pastikan kolom seller_id benar-benar ada di tabel reviews.
-        // Jika tidak ada, fallback ke perhitungan rating tanpa filter seller.
-        // Rating & total review
-        // Di DB saat ini kolom seller_id tidak ada di tabel reviews (lihat log SQL error sebelumnya),
-        // jadi gunakan agregat global agar dashboard tidak 0 karena error.
-        // Hanya hitung rating review yang statusnya approved (jika kolom status ada).
-        try {
-            $avgRating = (float) (Review::where('status', 'approved')->avg('rating') ?? 0);
-        } catch (\Throwable $e) {
-            $avgRating = (float) (Review::avg('rating') ?? 0);
-        }
+        // Tabel reviews tidak punya seller_id, jadi ulasan disaring lewat jasanya.
+        // withTrashed: ulasan atas jasa yang sudah dihapus tetap milik penjual ini.
+        $sellerReviews = Review::whereHas('service', fn ($q) => $q->withTrashed()->where('seller_id', $sellerId));
 
-        if (is_nan($avgRating)) $avgRating = 0;
-        $totalReviews = (int) (Review::count());
-
+        $reviewSummary = (clone $sellerReviews)
+            ->selectRaw('COUNT(*) as total, AVG(rating) as average')
+            ->first();
+        $avgRating = (float) ($reviewSummary->average ?? 0);
+        $totalReviews = (int) $reviewSummary->total;
 
         // --- Grafik 12 bulan ---
-        $months = [];
-        $orderCounts = [];
-        $incomeByMonth = [];
+        // Satu query per grafik lalu dikelompokkan di PHP, bukan satu query per bulan.
+        $start = now()->startOfMonth()->subMonths(11);
+        $monthStarts = collect(range(0, 11))->map(fn ($i) => $start->copy()->addMonths($i));
 
-        for ($i = 11; $i >= 0; $i--) {
-            $dt = now()->subMonths($i);
-            $key = $dt->format('Y-m');
-            $label = $dt->format('M');
-            $months[] = $label;
+        $ordersPerMonth = Order::where('seller_id', $sellerId)
+            ->where('created_at', '>=', $start)
+            ->get(['created_at'])
+            ->countBy(fn ($order) => $order->created_at->format('Y-m'));
 
-            $orderCounts[] = (int) Order::where('seller_id', $sellerId)
-                ->whereRaw('DATE_FORMAT(created_at, "%Y-%m") = ?', [$key])
-                ->count();
+        $incomePerMonth = TransactionHistory::where('user_id', $sellerId)
+            ->whereIn('type', ['escrow_release', 'seller_earning'])
+            ->where('created_at', '>=', $start)
+            ->get(['amount', 'created_at'])
+            ->groupBy(fn ($tx) => $tx->created_at->format('Y-m'))
+            ->map->sum('amount');
 
-            $incomeByMonth[] = (float) TransactionHistory::where('user_id', $sellerId)
-                ->whereIn('type', ['escrow_release', 'seller_earning'])
-                ->whereRaw('DATE_FORMAT(created_at, "%Y-%m") = ?', [$key])
-                ->sum('amount');
-
-        }
+        $months = $monthStarts->map->format('M')->all();
+        $orderCounts = $monthStarts->map(fn ($m) => (int) $ordersPerMonth->get($m->format('Y-m'), 0))->all();
+        $incomeByMonth = $monthStarts->map(fn ($m) => (float) $incomePerMonth->get($m->format('Y-m'), 0))->all();
 
         // --- Aktivitas terbaru (ringkas) ---
         $latestOrders = Order::with(['service:id,title', 'buyer:id,name'])
@@ -116,10 +85,10 @@ class SellerDashboardController extends Controller
             ->latest()
             ->get(['id', 'order_code', 'buyer_id', 'service_id', 'total_price', 'status', 'created_at']);
 
-        // reviews tidak punya seller_id, jadi ambil tanpa filter seller
-        $latestReviews = Review::with(['order:id,order_code', 'buyer:id,name'])
+        $latestReviews = (clone $sellerReviews)
+            ->with(['order:id,order_code'])
             ->latest('created_at')
-            ->get(['id', 'order_id', 'buyer_id', 'rating', 'comment', 'created_at']);
+            ->get(['id', 'order_id', 'service_id', 'rating', 'created_at']);
 
         $latestTransactions = TransactionHistory::with(['order:id,order_code', 'payment:id'])
             ->where('user_id', $sellerId)
@@ -219,36 +188,6 @@ class SellerDashboardController extends Controller
                 'values' => $incomeByMonth,
             ],
         ];
-
-        // Debug: dump variabel yang akan dikirim ke frontend + investigasi penyebab 0
-        // (Pastikan log ini bisa dipakai untuk membandingkan query mana yang mismatch)
-        $debugCounts = [
-            'service_count_all' => (int) Service::where('seller_id', $sellerId)->count(),
-            'service_count_approved' => (int) Service::where('seller_id', $sellerId)->where('status', 'approved')->count(),
-            'order_active_count' => (int) $activeOrders,
-            'order_completed_count' => (int) Order::where('seller_id', $sellerId)->where('status', 'completed')->count(),
-            'order_completed_sum_total_price' => (float) Order::where('seller_id', $sellerId)->where('status', 'completed')->sum('total_price'),
-            'transaction_income_release_sum' => (float) TransactionHistory::where('user_id', $sellerId)
-                ->whereIn('type', ['escrow_release', 'seller_earning'])
-                ->sum('amount'),
-
-            'transaction_income_pending_sum' => (float) TransactionHistory::where('user_id', $sellerId)
-                ->whereIn('type', ['escrow_pending', 'escrow_deposit'])
-                ->sum('amount'),
-            'avg_rating' => (float) $avgRating,
-            'total_reviews' => (int) $totalReviews,
-        ];
-
-        \Log::info('SellerDashboard debug', [
-            'seller_id' => $sellerId,
-            'stats' => $stats,
-            'charts' => $charts,
-            'latest_count' => count($latestItems),
-            'debugCounts' => $debugCounts,
-            'latest' => $latestItems,
-        ]);
-
-
 
         return response()->json([
             'status' => 'success',
