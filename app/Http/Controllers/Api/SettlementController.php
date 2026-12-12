@@ -246,7 +246,7 @@ class SettlementController extends Controller
 
         foreach ($confirmedOrders as $order) {
             try {
-                $primaryBankAccount = $order->seller->bankAccounts()->where('is_primary', true)->first();
+                $primaryBankAccount = $order->seller->bankAccounts->firstWhere('is_primary', true);
 
                 if (!$primaryBankAccount) {
                     $errors[] = "Order {$order->order_code}: Seller has no primary bank account";
